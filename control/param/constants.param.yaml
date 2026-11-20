@@ -1,0 +1,16 @@
+/polimove:
+  base_software_control:
+    ros__parameters:
+      # Reference line csv, rows: X, Y, S, VX
+      # A leading $HOME is replaced with your home directory (the output of `echo $HOME`)
+      reference_line_file: "$HOME/sim_challenge/trajectory_db/reference_line.csv"
+
+      # NODE
+      control_rate_hz: 100.0          # [Hz] Main loop rate
+
+      # VEHICLE
+      vehicle:
+        brake_bias_front: 0.6         # [-]  Share of the braking demand sent to the front axle
+        max_brake_pressure: 8.0e+6    # [Pa] Pressure asked for by a fully saturated braking demand
+        min_gear: 1                   # [#]  Lowest gear the controller shifts down to (integer)
+        max_gear: 6                   # [#]  Highest gear the controller shifts up to (integer)

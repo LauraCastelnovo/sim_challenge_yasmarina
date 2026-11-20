@@ -1,0 +1,16 @@
+/polimove:
+  base_software_control:
+    ros__parameters:
+
+      # LATERAL
+      lookahead_distance: 3.0   # [m]      Lookahead distance
+      steer_gain: 0.15          # [rad/m]  Proportional gain on the lookahead lateral error
+      steer_limit: 0.35         # [rad]    Symmetric saturation of the steering angle command
+
+      # LONGITUDINAL
+      throttle_gain: 0.1        # [s/m]    Speed error to throttle, saturated at 1
+      brake_gain: 10.0            # [Pa*s/m] Speed error to total brake pressure, saturated at vehicle.max_brake_pressure
+
+      # GEARSHIFT
+      upshift_rpm: 7000.0       # [rpm]    Above this engine speed the controller shifts one gear up
+      downshift_rpm: 3000.0     # [rpm]    Below this engine speed the controller shifts one gear down
