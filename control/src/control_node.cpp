@@ -1,29 +1,90 @@
 // ########################### Header Includes ###########################
 #include "control/control_node.hpp"
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace control {
 
+namespace {
+double g_last_steer_abs = 0.0;
+std::size_t g_car_idx   = 0;
+bool g_idx_initialized  = false;
+
+std::size_t FindClosestLocal(const std::vector<double> &tx, const std::vector<double> &ty,
+                             double x, double y, std::size_t center_idx, bool full_search) {
+  const std::size_t n = tx.size();
+  if (n == 0) return 0;
+
+  if (full_search) {
+    std::size_t best_idx = 0;
+    double best_d2 = std::numeric_limits<double>::max();
+    for (std::size_t i = 0; i < n; ++i) {
+      const double dx = tx[i] - x;
+      const double dy = ty[i] - y;
+      const double d2 = dx * dx + dy * dy;
+      if (d2 < best_d2) {
+        best_d2  = d2;
+        best_idx = i;
+      }
+    }
+    return best_idx;
+  }
+
+  // Finestra locale stretta (-30 punti indietro, +80 punti avanti ≈ +40m)
+  // per evitare salti tra tratti vicini nella zona di Curva 20 / Start
+  const int back_win  = 30;
+  const int fwd_win   = 80;
+  std::size_t best_idx = center_idx;
+  double best_d2 = std::numeric_limits<double>::max();
+
+  for (int offset = -back_win; offset <= fwd_win; ++offset) {
+    int raw_i = static_cast<int>(center_idx) + offset;
+    while (raw_i < 0) raw_i += static_cast<int>(n);
+    const std::size_t idx = static_cast<std::size_t>(raw_i) % n;
+
+    const double dx = tx[idx] - x;
+    const double dy = ty[idx] - y;
+    const double d2 = dx * dx + dy * dy;
+    if (d2 < best_d2) {
+      best_d2  = d2;
+      best_idx = idx;
+    }
+  }
+  return best_idx;
+}
+}  // namespace
+
 ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
     : rclcpp::Node("control_control", node_options) {
 
+  // Lateral control parameters
   declare_parameter<double>("lookahead_distance");
+  declare_parameter<double>("lookahead_vel_gain");
   declare_parameter<double>("steer_gain");
+  declare_parameter<double>("steer_d_gain");
   declare_parameter<double>("steer_limit");
 
+  // Longitudinal control parameters
   declare_parameter<double>("throttle_gain");
+  declare_parameter<double>("throttle_rate_limit");
   declare_parameter<double>("brake_gain");
+  declare_parameter<double>("max_brake_ratio");
+  declare_parameter<double>("brake_rate_limit");
 
+  // Gearshift parameters
   declare_parameter<double>("upshift_rpm");
   declare_parameter<double>("downshift_rpm");
 
+  // Vehicle and node constants
   vehicle_.brake_bias_front   = declare_parameter<double>("vehicle.brake_bias_front");
   vehicle_.max_brake_pressure = declare_parameter<double>("vehicle.max_brake_pressure");
   vehicle_.min_gear           = declare_parameter<std::int64_t>("vehicle.min_gear");
   vehicle_.max_gear           = declare_parameter<std::int64_t>("vehicle.max_gear");
   control_rate_hz_            = declare_parameter<double>("control_rate_hz");
 
+  // Subscribers
   auto qos_best_effort = rclcpp::QoS(rclcpp::QoSInitialization(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 1));
   qos_best_effort.best_effort();
 
@@ -34,16 +95,19 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
       "/sim_out", qos_best_effort,
       std::bind(&ControlNode::SimOutCbk, this, std::placeholders::_1), options);
 
+  // Publishers
   auto qos_reliable = rclcpp::QoS(rclcpp::QoSInitialization(RMW_QOS_POLICY_HISTORY_KEEP_LAST, 1));
   qos_reliable.reliable();
 
   pub_command_ = create_publisher<custom_msgs::msg::SimIn>("/sim_in", qos_reliable);
 
+  // Timers
   const double period = 1.0 / control_rate_hz_;
   const rclcpp::Duration node_period(floor(period), floor((period - floor(period)) * 1e9));
   timer_ = rclcpp::create_timer(
       this, clock_, node_period, std::bind(&ControlNode::TimerLoop, this), timer_callback_group_);
 
+  // Load reference line
   const std::string reference_line_file = ExpandHome(declare_parameter<std::string>("reference_line_file"));
   std::ifstream infile(reference_line_file);
   if (!infile.is_open()) {
@@ -85,7 +149,12 @@ void ControlNode::TimerLoop() {
   double engine_rpm = sim_out_msg->engine_rpm;
   std::int64_t gear = std::llround(sim_out_msg->gear_data);
 
+  // Aggiorna l'indice locale dell'auto sulla pista
+  g_car_idx = FindClosestLocal(track_.x, track_.y, x, y, g_car_idx, !g_idx_initialized);
+  g_idx_initialized = true;
+
   LateralCmd lateral_cmd           = ComputeLateralCmd(x, y, heading);
+  g_last_steer_abs                 = std::abs(lateral_cmd.steer_angle);
   LongitudinalCmd longitudinal_cmd = ComputeLongitudinalCmd(x, y, vx, engine_rpm, gear);
 
   custom_msgs::msg::SimIn command_msg{};
@@ -100,11 +169,10 @@ void ControlNode::TimerLoop() {
   pub_command_->publish(command_msg);
 }
 
-// PD lateral controller with velocity-scaled lookahead: eliminates high-speed zig-zag
+// Smooth Pure Pursuit lateral controller with local path tracking & steering rate limiter
 LateralCmd ControlNode::ComputeLateralCmd(double t_x, double t_y, double t_heading) {
-  const double base_lookahead = get_parameter("lookahead_distance").as_double();
-  const double base_gain      = get_parameter("steer_gain").as_double();
-  const double steer_limit    = get_parameter("steer_limit").as_double();
+  const double steer_limit = get_parameter("steer_limit").as_double();
+  const double dt          = 1.0 / control_rate_hz_;
 
   double vx = 0.0;
   {
@@ -114,41 +182,73 @@ LateralCmd ControlNode::ComputeLateralCmd(double t_x, double t_y, double t_headi
     }
   }
 
-  const double lookahead_distance = std::max(base_lookahead, 0.45 * vx);
+  // Distanza di lookahead Pure Pursuit proporzionale alla velocità
+  const double lookahead_dist = std::clamp(7.5 + 0.35 * vx, 7.5, 30.0);
 
-  const double lookahead_x = t_x + lookahead_distance * std::cos(t_heading);
-  const double lookahead_y = t_y + lookahead_distance * std::sin(t_heading);
+  // Avanza lungo la traiettoria partendo da g_car_idx finché non raggiunge lookahead_dist
+  const std::size_t n_pts = track_.x.size();
+  std::size_t target_idx  = g_car_idx;
+  double accum_dist       = 0.0;
 
-  const std::size_t closest_idx = track_.FindClosestPoint(lookahead_x, lookahead_y);
+  for (std::size_t step = 0; step < 300; ++step) {
+    const std::size_t idx_curr = (g_car_idx + step) % n_pts;
+    const std::size_t idx_next = (g_car_idx + step + 1) % n_pts;
+    accum_dist += std::hypot(track_.x[idx_next] - track_.x[idx_curr],
+                             track_.y[idx_next] - track_.y[idx_curr]);
+    target_idx = idx_next;
+    if (accum_dist >= lookahead_dist) {
+      break;
+    }
+  }
 
-  const double lat_error =
-      -(track_.x.at(closest_idx) - lookahead_x) * std::sin(t_heading) +
-      (track_.y.at(closest_idx) - lookahead_y) * std::cos(t_heading);
+  // Angolo verso il punto target (Pure Pursuit)
+  const double dx_target = track_.x[target_idx] - t_x;
+  const double dy_target = track_.y[target_idx] - t_y;
+  const double actual_ld = std::max(std::hypot(dx_target, dy_target), 1.0);
 
-  static double prev_lat_error = 0.0;
-  static bool first_call       = true;
-  const double dt              = 1.0 / control_rate_hz_;
-  const double d_lat_error     = first_call ? 0.0 : (lat_error - prev_lat_error) / dt;
-  prev_lat_error               = lat_error;
-  first_call                   = false;
+  double alpha = std::atan2(dy_target, dx_target) - t_heading;
+  while (alpha > M_PI)  alpha -= 2.0 * M_PI;
+  while (alpha < -M_PI) alpha += 2.0 * M_PI;
 
-  const double kp = (vx > 20.0) ? (base_gain * 0.5) : base_gain;
-  const double kd = (vx > 20.0) ? 0.15 : 0.0;
+  constexpr double kWheelbase = 2.9;
+  const double raw_steer = 0.75 * std::atan2(2.0 * kWheelbase * std::sin(alpha), actual_ld);
 
-  const double effective_limit = (vx > 20.0) ? 0.05 : steer_limit;
+  double dynamic_limit = steer_limit;
+  if (vx < 10.0) {
+    dynamic_limit = std::min(steer_limit, 0.14);
+  } else if (vx > 20.0) {
+    dynamic_limit = std::min(steer_limit, 1.5 / (vx + 4.0));
+  }
+
+  const double target_steer = std::clamp(raw_steer, -dynamic_limit, dynamic_limit);
+
+  static double filtered_steer = 0.0;
+  const double max_steer_rate  = (vx > 25.0) ? 0.45 : 0.90;
+  const double max_delta       = max_steer_rate * dt;
+
+  const double rate_limited = std::clamp(target_steer, filtered_steer - max_delta, filtered_steer + max_delta);
+  filtered_steer            = 0.65 * filtered_steer + 0.35 * rate_limited;
 
   LateralCmd cmd{};
-  cmd.steer_angle = std::clamp(kp * lat_error + kd * d_lat_error, -effective_limit, effective_limit);
+  cmd.steer_angle = filtered_steer;
   return cmd;
 }
 
-// Straight-line top speed test: triggers ONLY on the long back straight (offset 800)
+// Race-ready longitudinal controller with Launch/Traction Control & Lookahead Braking
 LongitudinalCmd ControlNode::ComputeLongitudinalCmd(double t_x, double t_y, double t_vx, double t_engine_rpm,
                                                     std::int64_t t_gear) {
-  const double throttle_gain = get_parameter("throttle_gain").as_double();
-  const double brake_gain    = get_parameter("brake_gain").as_double();
-  const double upshift_rpm   = get_parameter("upshift_rpm").as_double();
-  const double downshift_rpm = get_parameter("downshift_rpm").as_double();
+  (void)t_x;
+  (void)t_y;
+
+  const double throttle_gain       = get_parameter("throttle_gain").as_double();
+  const double throttle_rate_limit = get_parameter("throttle_rate_limit").as_double();
+  const double brake_gain          = get_parameter("brake_gain").as_double();
+  const double max_brake_ratio     = get_parameter("max_brake_ratio").as_double();
+  const double brake_rate_limit    = get_parameter("brake_rate_limit").as_double();
+  const double upshift_rpm         = get_parameter("upshift_rpm").as_double();
+  const double downshift_rpm       = get_parameter("downshift_rpm").as_double();
+
+  const double dt = 1.0 / control_rate_hz_;
 
   LongitudinalCmd cmd{};
 
@@ -160,87 +260,40 @@ LongitudinalCmd ControlNode::ComputeLongitudinalCmd(double t_x, double t_y, doub
     cmd.gear = std::max(cmd.gear - 1, vehicle_.min_gear);
   }
 
-  // Track and log the maximum speed reached
-  static double max_vx = 0.0;
-  if (t_vx > max_vx) {
-    max_vx = t_vx;
-    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 500,
-                         "New Top Speed: %.2f m/s (%.1f km/h) | Gear: %ld | RPM: %.0f",
-                         max_vx, max_vx * 3.6, cmd.gear, t_engine_rpm);
-  }
-
-  const std::size_t closest_idx = track_.FindClosestPoint(t_x, t_y);
-  const std::size_t n           = track_.x.size();
-
-  // Require at least 800 straight points (~400m) so it ONLY triggers on the long back straight
-  bool on_long_straight = false;
-  if (n > 810) {
-    auto segment_angle = [&](std::size_t idx) {
-      std::size_t i0 = idx % n;
-      std::size_t i1 = (idx + 10) % n;
-      return std::atan2(track_.y.at(i1) - track_.y.at(i0), track_.x.at(i1) - track_.x.at(i0));
-    };
-
-    const double base_angle = segment_angle(closest_idx);
-    on_long_straight = true;
-    for (std::size_t offset = 200; offset <= 800; offset += 200) {
-      const double a    = segment_angle(closest_idx + offset);
-      const double diff = std::abs(std::atan2(std::sin(a - base_angle), std::cos(a - base_angle)));
-      if (diff > 0.05) {
-        on_long_straight = false;
-        break;
-      }
-    }
-  }
-
-  // Once triggered on the long straight, latch full-throttle until speed exceeds 80 m/s or braking zone (offset 200)
-  static bool test_active        = false;
-  static double current_throttle = 0.3;
-
-  if (on_long_straight && t_vx > 15.0) {
-    test_active = true;
-  }
-
-  // Check if a corner is within 200 points (~100m) to stop the test
-  bool corner_near = false;
-  if (test_active && n > 210) {
-    auto segment_angle = [&](std::size_t idx) {
-      std::size_t i0 = idx % n;
-      std::size_t i1 = (idx + 10) % n;
-      return std::atan2(track_.y.at(i1) - track_.y.at(i0), track_.x.at(i1) - track_.x.at(i0));
-    };
-    const double a0   = segment_angle(closest_idx);
-    const double a200 = segment_angle(closest_idx + 200);
-    if (std::abs(std::atan2(std::sin(a200 - a0), std::cos(a200 - a0))) > 0.05) {
-      corner_near = true;
-      test_active = false;
-    }
-  }
-
-  if (test_active && !corner_near) {
-    RCLCPP_INFO_ONCE(get_logger(), "Long straight detected! Starting full-throttle top speed run...");
-    current_throttle = std::min(1.0, current_throttle + 0.005);
-    cmd.throttle     = current_throttle;
-    return cmd;
-  } else {
-    current_throttle = 0.3;
-  }
-
-  // Normal baseline speed controller through corners and braking zones
-  const double speed_error = track_.vx.at(closest_idx) - t_vx;
-
-  if (speed_error >= 0.0) {
-    cmd.throttle = std::clamp(throttle_gain * speed_error, 0.0, 1.0);
-    return cmd;
-  }
-
-  const double brake_demand = std::clamp(-brake_gain * speed_error, 0.0, vehicle_.max_brake_pressure);
-  cmd.brake_pressure_fl = vehicle_.brake_bias_front * brake_demand;
-  cmd.brake_pressure_fr = vehicle_.brake_bias_front * brake_demand;
-  cmd.brake_pressure_rl = (1.0 - vehicle_.brake_bias_front) * brake_demand;
-  cmd.brake_pressure_rr = (1.0 - vehicle_.brake_bias_front) * brake_demand;
-
-  return cmd;
+  // Lookahead sulla velocità target partendo da g_car_idx
+  const std::size_t n_pts       = track_.x.size();
+  const std::size_t horizon_pts = static_cast<std::size_t>(std::clamp(t_vx * 0.9, 8.0, 55.0));
+  constexpr double kSpeedScale = 0.85;
+double target_vx = track_.vx[g_car_idx] * kSpeedScale;
+for (std::size_t k = 1; k <= horizon_pts; ++k) {
+const double v_ahead = track_.vx[(g_car_idx + k) % n_pts] * kSpeedScale;
+if (v_ahead < target_vx) {
+target_vx = v_ahead;
 }
-
-} // namespace control
+}
+const double speed_error = target_vx - t_vx;
+static double current_throttle = 0.0;
+static double current_brake    = 0.0;
+if (speed_error >= 0.0) {
+const double speed_traction_cap   = std::clamp(0.40 + 0.025 * t_vx, 0.40, 1.0);
+const double steer_traction_cap   = std::clamp(1.0 - 2.6 * g_last_steer_abs, 0.30, 1.0);
+const double max_allowed_throttle = std::min(speed_traction_cap, steer_traction_cap);
+const double raw_throttle   = std::clamp(throttle_gain * speed_error, 0.0, max_allowed_throttle);
+const double effective_rate = (t_vx < 15.0) ? std::min(throttle_rate_limit, 0.32) : throttle_rate_limit;
+current_throttle = std::clamp(raw_throttle, 0.0, current_throttle + effective_rate * dt);
+current_brake    = 0.0;
+cmd.throttle     = current_throttle;
+return cmd;
+}
+// Modulated braking
+current_throttle              = 0.0;
+const double max_safe_brake   = max_brake_ratio * vehicle_.max_brake_pressure;
+const double raw_brake_demand = std::clamp(-brake_gain * speed_error, 0.0, max_safe_brake);
+current_brake                 = std::clamp(raw_brake_demand, 0.0, current_brake + brake_rate_limit * dt);
+cmd.brake_pressure_fl = vehicle_.brake_bias_front * current_brake;
+cmd.brake_pressure_fr = vehicle_.brake_bias_front * current_brake;
+cmd.brake_pressure_rl = (1.0 - vehicle_.brake_bias_front) * current_brake;
+cmd.brake_pressure_rr = (1.0 - vehicle_.brake_bias_front) * current_brake;
+return cmd;
+}
+}  // namespace control

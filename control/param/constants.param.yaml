@@ -3,7 +3,7 @@
     ros__parameters:
       # Reference line csv, rows: X, Y, S, VX
       # A leading $HOME is replaced with your home directory (the output of `echo $HOME`)
-      reference_line_file: "$HOME/sim_challenge/trajectory_db/reference_line.csv"
+      reference_line_file: "$HOME/sim_challenge/trajectory_db/reference_line_opt.csv"
 
       # NODE
       control_rate_hz: 100.0          # [Hz] Main loop rate
