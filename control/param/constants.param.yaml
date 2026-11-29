@@ -3,7 +3,7 @@
     ros__parameters:
       # Reference line csv, rows: X, Y, S, VX
       # A leading $HOME is replaced with your home directory (the output of `echo $HOME`)
-      reference_line_file: "$HOME/sim_challenge/trajectory_db/reference_line_opt.csv"
+      reference_line_file: "$HOME/sim_challenge/trajectory_db/reference_line.csv"
 
       # NODE
       control_rate_hz: 100.0          # [Hz] Main loop rate
@@ -14,3 +14,10 @@
         max_brake_pressure: 8.0e+6    # [Pa] Pressure asked for by a fully saturated braking demand
         min_gear: 1                   # [#]  Lowest gear the controller shifts down to (integer)
         max_gear: 6                   # [#]  Highest gear the controller shifts up to (integer)
+
+      # MODEL (our additions, race controller v1; the official values above are unchanged)
+      model:
+        wheelbase: 3.115              # [m]  physical wheelbase (simulator vehicle data, Monza notes)
+        wheel_radius: 0.3109          # [m]  rear wheel radius (simulator code)
+        gear_ratios: [8.689393939393940, 6.441558441558441, 4.973262032085561, 4.004784688995215, 3.354978354978355, 2.918831168831169]  # [-] overall engine/wheel ratio per gear (simulator code; 6th: 7408 rpm at 294.4 km/h, V1_TOPSPEED_COAST)
+        curvature_smooth_half: 10     # [points] curvature moving average over 2*10+1 points (10 m)

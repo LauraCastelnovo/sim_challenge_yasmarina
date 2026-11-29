@@ -1,21 +1,51 @@
 /polimove:
   base_software_control:
     ros__parameters:
+      # Race controller v1 (Yas Marina). Sources: 01_analysis/vehicle_measurements.md, CHANGELOG section B.
 
-      # LATERAL
-      lookahead_distance: 3.0       # [m]      Minimum lookahead distance at low speed
-      lookahead_vel_gain: 0.40      # [s]      Additional lookahead per m/s of speed (L = L0 + kv * vx)
-      steer_gain: 0.15              # [rad/m]  Proportional gain on lookahead lateral error
-      steer_d_gain: 0.12            # [rad*s/m] Derivative damping gain on lateral error rate
-      steer_limit: 0.35             # [rad]    Symmetric saturation of the steering angle command
+      # LATERAL (law of the vehicle test driver 02_tools/perf_driver.py, validated in every Yas test run)
+      lookahead_time: 0.5          # [s]      pure pursuit lookahead = speed * this ...
+      lookahead_min: 6.0           # [m]      ... clamped to [min, max]
+      lookahead_max: 30.0          # [m]
+      steer_limit: 0.32            # [rad]    steering actuator limit (Monza measurement)
+      steer_rate_limit: 0.8        # [rad/s]  steering command rate limit
+      state_prediction_time: 0.06  # [s]      pose prediction, steering pure delay 0.05 s (S1_STEP80_003)
+      yaw_damp_gain: 0.04          # [s]      steering per rad/s of yaw-rate error (v*kappa - r)
+      fb_accel_budget: 6.0         # [m/s^2]  lateral acceleration the feedback may add (delta_fb <= a*L/v^2)
 
-      # LONGITUDINAL
-      throttle_gain: 0.12           # [s/m]    Speed error to throttle, saturated at 1
-      throttle_rate_limit: 0.8      # [1/s]    Max throttle increase per second (prevents wheelspin)
-      brake_gain: 250000.0          # [Pa*s/m] Speed error to total brake pressure (scaled to 8e6 Pa)
-      max_brake_ratio: 0.45         # [-]      Max fraction of max_brake_pressure used (prevents lockup)
-      brake_rate_limit: 12.0e+6     # [Pa/s]   Max brake pressure increase per second
+      # THROTTLE AND TRACTION CONTROL
+      throttle_kp: 0.25            # [s/m]    pedal per m/s of speed error
+      throttle_base: 0.10          # [-]      base pedal ...
+      throttle_base_slope: 0.004   # [s/m]    ... + slope*v (drag compensation)
+      beta_cap_start: 0.04         # [rad]    side slip where the pedal cap starts (Monza K04)
+      beta_cap_end: 0.12           # [rad]    side slip where the cap reaches cap_min
+      beta_min_speed: 3.0          # [m/s]    side slip ignored below this (pi/2 at standstill)
+      cap_min: 0.2                 # [-]      lowest pedal cap
+      cap_rise_rate: 1.5           # [1/s]    cap recovery rate
+      slip_limit: 0.06             # [-]      rear wheel slip where traction control cuts (0.06 is 0.3 s faster than 0.10, batch G1/T1)
+      slip_gain: 6.0               # [-]      cap reduction per unit of slip above the limit
+      release_ay: 8.0              # [m/s^2]  above this lateral acceleration the pedal is released gradually ...
+      release_rate: 2.0            # [1/s]    ... at this rate (lift-off oversteer, CIRCLE_R100_START)
+
+      # BRAKING (command in bar: the simulator reads bar and saturates at 120 bar per wheel)
+      preview_time: 2.0            # [s]      safety preview distance = speed * this ...
+      preview_min: 20.0            # [m]      ... clamped to [min, max]
+      preview_max: 250.0           # [m]
+      brake_onset_decel: 0.3       # [m/s^2]  brake when the needed deceleration exceeds this ...
+      brake_speed_tol: 1.5         # [m/s]    ... or the car is this much above the reference
+      brake_ff_gain: 6.5           # [bar/(m/s^2)] total demand per m/s^2 (100 bar -> 15.7-18, 120 -> 19-20, 150 -> 23.7 m/s^2)
+      brake_gain: 15.0             # [bar*s/m] total demand per m/s above the reference
+      ellipse_mu: 1.75             # [-]      friction ellipse, measured steady-state lateral grip (R100)
+      ellipse_room_min: 0.3        # [-]      the ellipse never removes more than 70 % of the demand
+      brake_max_total: 150.0       # [bar]    total demand limit (front 90 bar: stable above 150 km/h, S4_B150)
+      brake_front_base: 40.0       # [bar]    front pressure per wheel limit = base ...
+      brake_front_slope: 0.3       # [bar/(km/h)] ... + slope * speed (no front lock: 60 bar < 50 km/h, 72 < 100, 90 < 150)
+      brake_slew_rate: 600.0       # [bar/s]  brake demand rate limit
+      brake_lead_time: 0.30         # [s]      B2: follow the profile braking curve from v*this ahead (brake build-up)
+      preview_trigger_decel: 16.0  # [m/s^2]  B2: the preview brakes only if it needs more than this (car above the curve)
 
       # GEARSHIFT
-      upshift_rpm: 7200.0           # [rpm]    Above this engine speed the controller shifts one gear up
-      downshift_rpm: 3200.0         # [rpm]    Below this engine speed the controller shifts one gear down
+      upshift_rpm_low: 7500.0      # [rpm]    gears 1-2 (grip limited; G4 7500/7800 best of G1-G4)
+      upshift_rpm: 7700.0          # [rpm]    gears 3+ (later is faster; next gear engages ~200 rpm higher, limiter 8000)
+      downshift_target_rpm: 6000.0 # [rpm]    downshift when the lower gear would run at or below this
+      shift_min_interval: 0.4      # [s]      minimum time between two shifts (shift delay 0.20 s)
