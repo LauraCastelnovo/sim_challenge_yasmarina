@@ -4,14 +4,14 @@
       # Race controller v1 (Yas Marina). Sources: 01_analysis/vehicle_measurements.md, CHANGELOG section B.
 
       # LATERAL (law of the vehicle test driver 02_tools/perf_driver.py, validated in every Yas test run)
-      lookahead_time: 0.5          # [s]      pure pursuit lookahead = speed * this ...
+      lookahead_time: 0.48          # [s]      pure pursuit lookahead = speed * this ...
       lookahead_min: 6.0           # [m]      ... clamped to [min, max]
       lookahead_max: 30.0          # [m]
       steer_limit: 0.32            # [rad]    steering actuator limit (Monza measurement)
       steer_rate_limit: 0.8        # [rad/s]  steering command rate limit
       state_prediction_time: 0.06  # [s]      pose prediction, steering pure delay 0.05 s (S1_STEP80_003)
-      yaw_damp_gain: 0.04          # [s]      steering per rad/s of yaw-rate error (v*kappa - r)
-      fb_accel_budget: 6.0         # [m/s^2]  lateral acceleration the feedback may add (delta_fb <= a*L/v^2)
+      yaw_damp_gain: 0.055          # [s]      steering per rad/s of yaw-rate error (v*kappa - r)
+      fb_accel_budget: 8.5         # [m/s^2]  lateral acceleration the feedback may add (delta_fb <= a*L/v^2)
 
       # THROTTLE AND TRACTION CONTROL
       throttle_kp: 0.25            # [s/m]    pedal per m/s of speed error
@@ -21,7 +21,7 @@
       beta_cap_end: 0.12           # [rad]    side slip where the cap reaches cap_min
       beta_min_speed: 3.0          # [m/s]    side slip ignored below this (pi/2 at standstill)
       cap_min: 0.2                 # [-]      lowest pedal cap
-      cap_rise_rate: 1.5           # [1/s]    cap recovery rate
+      cap_rise_rate: 4.0           # [1/s]    cap recovery rate
       slip_limit: 0.06             # [-]      rear wheel slip where traction control cuts (0.06 is 0.3 s faster than 0.10, batch G1/T1)
       slip_gain: 6.0               # [-]      cap reduction per unit of slip above the limit
       release_ay: 8.0              # [m/s^2]  above this lateral acceleration the pedal is released gradually ...
@@ -31,8 +31,8 @@
       preview_time: 2.0            # [s]      safety preview distance = speed * this ...
       preview_min: 20.0            # [m]      ... clamped to [min, max]
       preview_max: 250.0           # [m]
-      brake_onset_decel: 0.3       # [m/s^2]  brake when the needed deceleration exceeds this ...
-      brake_speed_tol: 1.5         # [m/s]    ... or the car is this much above the reference
+      brake_onset_decel: 0.5       # [m/s^2]  brake when the needed deceleration exceeds this ...
+      brake_speed_tol: 1.2         # [m/s]    ... or the car is this much above the reference
       brake_ff_gain: 6.5           # [bar/(m/s^2)] total demand per m/s^2 (100 bar -> 15.7-18, 120 -> 19-20, 150 -> 23.7 m/s^2)
       brake_gain: 15.0             # [bar*s/m] total demand per m/s above the reference
       ellipse_mu: 1.75             # [-]      friction ellipse, measured steady-state lateral grip (R100)

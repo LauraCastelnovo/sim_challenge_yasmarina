@@ -164,9 +164,11 @@ LateralCmd ControlNode::ComputeLateralCmd(const VehicleState &t_state) {
   const double d_ff  = std::atan(wheelbase_ * k_here);
   // Feedback = position correction of pure pursuit + yaw-rate damping, limited to the lateral acceleration
   // budget at the current speed (delta = a*L/v^2): at high speed a large feedback angle would ask for many g.
-  const double d_fb   = (d_pp - d_ff) + get_parameter("yaw_damp_gain").as_double() * (v * k_here - t_state.omegaz);
-  const double budget = std::min(steer_limit, get_parameter("fb_accel_budget").as_double() * wheelbase_ / std::max(v * v, 1.0));
-  const double delta  = std::clamp(d_ff + std::clamp(d_fb, -budget, budget), -steer_limit, steer_limit);
+  const double d_yaw   = get_parameter("yaw_damp_gain").as_double() * (v * k_here - t_state.omegaz);
+  const double d_pp_fb = d_pp - d_ff;
+  const double budget  = std::min(steer_limit, get_parameter("fb_accel_budget").as_double() * wheelbase_ / std::max(v * v, 1.0));
+  const double d_fb    = std::clamp(d_pp_fb, -budget, budget) + std::clamp(d_yaw, -0.08, 0.08);
+  const double delta   = std::clamp(d_ff + d_fb, -steer_limit, steer_limit);
 
   const double rate = get_parameter("steer_rate_limit").as_double() * dt;
   steer_cmd_ += std::clamp(delta - steer_cmd_, -rate, rate);
@@ -239,7 +241,7 @@ LongitudinalCmd ControlNode::ComputeLongitudinalCmd(const VehicleState &t_state)
   LongitudinalCmd cmd{};
   if (brake_cmd_ > 0.5) {
     throttle_cmd_  = 0.0;
-    traction_cap_  = std::min(traction_cap_, 0.5);   // no full-pedal step at the end of a braking zone
+    traction_cap_  = std::min(traction_cap_, 0.90);  // TC handles slip/beta in real time
     const double b = std::min(brake_cmd_, vehicle_.max_brake_pressure);
     cmd.brake_pressure_fl = cmd.brake_pressure_fr = vehicle_.brake_bias_front * b;   // [bar]
     cmd.brake_pressure_rl = cmd.brake_pressure_rr = (1.0 - vehicle_.brake_bias_front) * b;
@@ -247,7 +249,8 @@ LongitudinalCmd ControlNode::ComputeLongitudinalCmd(const VehicleState &t_state)
   }
 
   // ---- throttle: speed-dependent base pedal + proportional term ----
-  double thr = std::clamp(P("throttle_base") + P("throttle_base_slope") * v + P("throttle_kp") * speed_error, 0.0, 1.0);
+  const double a_ff = std::max(0.0, a_prof) * 0.040;
+  double thr = std::clamp(P("throttle_base") + P("throttle_base_slope") * v + a_ff + P("throttle_kp") * speed_error, 0.0, 1.0);
   if (in_brake_zone) {
     thr = std::min(thr, P("throttle_base") + P("throttle_base_slope") * v);  // no acceleration inside a braking zone
   }

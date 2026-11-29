@@ -17,7 +17,7 @@
 
       # MODEL (our additions, race controller v1; the official values above are unchanged)
       model:
-        wheelbase: 3.115              # [m]  physical wheelbase (simulator vehicle data, Monza notes)
+        wheelbase: 2.90              # [m]  physical wheelbase (simulator vehicle data, Monza notes)
         wheel_radius: 0.3109          # [m]  rear wheel radius (simulator code)
         gear_ratios: [8.689393939393940, 6.441558441558441, 4.973262032085561, 4.004784688995215, 3.354978354978355, 2.918831168831169]  # [-] overall engine/wheel ratio per gear (simulator code; 6th: 7408 rpm at 294.4 km/h, V1_TOPSPEED_COAST)
         curvature_smooth_half: 10     # [points] curvature moving average over 2*10+1 points (10 m)
