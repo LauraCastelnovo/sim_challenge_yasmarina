@@ -30,6 +30,32 @@ ControlNode::ControlNode(const rclcpp::NodeOptions &node_options)
   for (const char *name : kDoubleParams) {
     declare_parameter<double>(name);
   }
+  // X1-X3 (11-29, race controller v2 = teammate v47 + these switches). Defaults = teammate behaviour (all off).
+  declare_parameter<double>("lowgear_exit_enable", 0.0);  // X1 [0/1]
+  declare_parameter<double>("lowgear_ay_start", 11.8);    // X1 [m/s^2] 1.2 g: limit starts
+  declare_parameter<double>("lowgear_ay_full", 16.7);     // X1 [m/s^2] 1.7 g: cap reaches lowgear_cap_min
+  declare_parameter<double>("lowgear_cap_min", 0.30);     // X1 [-]
+  declare_parameter<double>("lowgear_rise_rate", 1.5);    // X1 [1/s] pedal rise rate limit above lowgear_ay_start
+  declare_parameter<double>("full_throttle_enable", 0.0); // X2 [0/1]
+  declare_parameter<double>("full_aprof_min", 1.0);       // X2 [m/s^2] profile acceleration ahead above this
+  declare_parameter<double>("full_ay_max", 9.8);          // X2 [m/s^2] only below this lateral acceleration
+  declare_parameter<double>("full_err_min", 0.0);         // X2 [m/s] only when the car is below the reference
+  declare_parameter<double>("preview_err_max", 1.0e9);    // X3 [m/s] preview braking only if err_a < this
+  declare_parameter<double>("thr_preview_time", 0.0);     // F4a [s] throttle P-term uses the reference v*this ahead (0 = at the car)
+  declare_parameter<double>("thr_preview_min_gear", 1.0); // F4c [#] throttle preview only from this gear
+  declare_parameter<double>("thr_preview_ay_max", 1.0e9); // F4c [m/s^2] throttle preview only below this |ay|
+  declare_parameter<double>("ellipse_ref_time", -1.0);    // F5 [s] ellipse also on v^2*|kappa_ref| up to v*this ahead (<0 = off)
+  declare_parameter<double>("brake_release_rate", 0.0);   // F4b [bar/s] brake demand decrease rate (0 = brake_slew_rate)
+  declare_parameter<double>("full_lookahead_time", 0.0);  // F6 [s] X2 full pedal only if the profile still accelerates v*this ahead (0 = off)
+  declare_parameter<double>("gear_hold_ay", 1.0e9);
+  // F10 (FT22, C6 entry with braking 20: both front wheels locked at 153 km/h and stayed locked, no steering):
+  // anti-lock per axle. Braking slip = (v - wheel speed * radius) / v; above abs_slip the axle pressure factor falls at
+  // abs_release_rate (down to 0, so a locked wheel can spin up again), below it rises again at abs_recover_rate.
+  declare_parameter<double>("abs_enable", 0.0);           // F10 [0/1]
+  declare_parameter<double>("abs_slip", 0.10);            // F10 [-]   braking slip threshold
+  declare_parameter<double>("abs_release_rate", 10.0);    // F10 [1/s] factor decrease rate above the threshold
+  declare_parameter<double>("abs_recover_rate", 4.0);     // F10 [1/s] factor increase rate below the threshold
+  declare_parameter<double>("abs_min_speed", 5.0);        // F10 [m/s] inactive below this speed       // F8 [m/s^2] no gear change while |ay| > this (upshift still at the limiter); 1e9 = off
 
   // Official vehicle and node constants (constants.param.yaml, values unchanged)
   vehicle_.brake_bias_front   = declare_parameter<double>("vehicle.brake_bias_front");
@@ -107,6 +133,7 @@ void ControlNode::TimerLoop() {
   VehicleState st;
   st.x = m->x; st.y = m->y; st.heading = m->heading; st.vx = m->vx; st.omegaz = m->omegaz;
   st.beta = m->beta; st.ay = m->ay; st.engine_rpm = m->engine_rpm; st.gear = std::llround(m->gear_data);
+  st.wheel_fl = m->wheel_fl; st.wheel_fr = m->wheel_fr;
   st.wheel_rl = m->wheel_rl; st.wheel_rr = m->wheel_rr;
 
   const LateralCmd lat       = ComputeLateralCmd(st);
@@ -218,7 +245,9 @@ LongitudinalCmd ControlNode::ComputeLongitudinalCmd(const VehicleState &t_state)
 
   // ---- braking ----
   double brake_target = 0.0;
-  const bool preview_brake = a_req < -P("preview_trigger_decel");
+  // X3: the preview is a safety net for a car ABOVE the curve; FT1 (C12): it kept braking 122 bar with the car
+  // already 12 km/h below the reference. preview_err_max = 1e9 -> teammate behaviour.
+  const bool preview_brake = a_req < -P("preview_trigger_decel") && err_a < P("preview_err_max");
   if (in_brake_zone || err_a < -tol || preview_brake) {
     const double on_curve = std::clamp(1.0 - err_a / tol, 0.0, 1.0);      // 1 on/above the curve, 0 at tol below
     brake_target = P("brake_ff_gain") * std::max(0.0, -a_prof) * on_curve + P("brake_gain") * std::max(0.0, -err_a);
@@ -226,7 +255,19 @@ LongitudinalCmd ControlNode::ComputeLongitudinalCmd(const VehicleState &t_state)
       brake_target = std::max(brake_target, P("brake_ff_gain") * (-a_req));
     }
     // friction ellipse: braking and cornering share the tyre (Monza: braking in the corner stole lateral grip)
-    const double ratio = std::clamp(std::abs(t_state.ay) / (P("ellipse_mu") * kGravity), 0.0, 1.0);
+    // F5 (FT11, C12): braking into the turn-in kept the car from turning, so the MEASURED |ay| stayed ~0 and the
+    // ellipse did not reduce the brake. Use also the lateral acceleration the reference asks for: v^2*|kappa| up to
+    // v*ellipse_ref_time ahead. ellipse_ref_time < 0 -> teammate behaviour (measured |ay| only).
+    double ay_ell = std::abs(t_state.ay);
+    if (P("ellipse_ref_time") >= 0.0) {
+      const std::size_t steps = static_cast<std::size_t>(v * P("ellipse_ref_time") / spacing) + 1;
+      double kmax = 0.0;
+      for (std::size_t q = 0; q <= steps; ++q) {
+        kmax = std::max(kmax, std::abs(track_.kappa[track_.Next(idx_ego_, q)]));
+      }
+      ay_ell = std::max(ay_ell, v * v * kmax);
+    }
+    const double ratio = std::clamp(ay_ell / (P("ellipse_mu") * kGravity), 0.0, 1.0);
     brake_target *= std::max(P("ellipse_room_min"), std::sqrt(1.0 - ratio * ratio));
     // speed-dependent limit: front pressure per wheel <= base + slope*v[km/h] avoids front wheel lock
     // (60 bar locks < 50 km/h, 72 bar < 100 km/h, 90 bar < 150 km/h; 51 bar never: S4_B120, S4_B150, B1, B2)
@@ -234,8 +275,11 @@ LongitudinalCmd ControlNode::ComputeLongitudinalCmd(const VehicleState &t_state)
                                 (P("brake_front_base") + P("brake_front_slope") * v * 3.6) / vehicle_.brake_bias_front);
     brake_target = std::clamp(brake_target, 0.0, cap);
   }
+  // F4b: release faster than build-up (measured FT6: wheel pressure follows a release in ~0.07 s; at 600 bar/s
+  // our own slew took ~0.2 s to release 115 bar). brake_release_rate = 0 -> teammate behaviour.
   const double slew = P("brake_slew_rate") * dt;
-  brake_cmd_ += std::clamp(brake_target - brake_cmd_, -slew, slew);
+  const double rel  = (P("brake_release_rate") > 0.0 ? P("brake_release_rate") : P("brake_slew_rate")) * dt;
+  brake_cmd_ += std::clamp(brake_target - brake_cmd_, -rel, slew);
   brake_cmd_ = std::max(brake_cmd_, 0.0);
 
   LongitudinalCmd cmd{};
@@ -245,14 +289,56 @@ LongitudinalCmd ControlNode::ComputeLongitudinalCmd(const VehicleState &t_state)
     const double b = std::min(brake_cmd_, vehicle_.max_brake_pressure);
     cmd.brake_pressure_fl = cmd.brake_pressure_fr = vehicle_.brake_bias_front * b;   // [bar]
     cmd.brake_pressure_rl = cmd.brake_pressure_rr = (1.0 - vehicle_.brake_bias_front) * b;
+    // F10 anti-lock (off by default)
+    const double vabs = std::max(t_state.vx, 0.0);
+    if (P("abs_enable") > 0.5 && vabs > P("abs_min_speed")) {
+      const double sf = (vabs - 0.5 * (t_state.wheel_fl + t_state.wheel_fr) * wheel_radius_) / vabs;
+      const double sr = (vabs - 0.5 * (t_state.wheel_rl + t_state.wheel_rr) * wheel_radius_) / vabs;
+      abs_front_ = std::clamp(abs_front_ + (sf > P("abs_slip") ? -P("abs_release_rate") : P("abs_recover_rate")) * dt, 0.0, 1.0);
+      abs_rear_  = std::clamp(abs_rear_  + (sr > P("abs_slip") ? -P("abs_release_rate") : P("abs_recover_rate")) * dt, 0.0, 1.0);
+      // F10b (FT31: releasing only the front axle at the C6 entry left the rear braking alone, side slip 0.10):
+      // one factor for both axles, so the front/rear brake balance stays as set
+      const double f = std::min(abs_front_, abs_rear_);
+      cmd.brake_pressure_fl *= f; cmd.brake_pressure_fr *= f;
+      cmd.brake_pressure_rl *= f; cmd.brake_pressure_rr *= f;
+    } else {
+      abs_front_ = abs_rear_ = 1.0;
+    }
     return cmd;
   }
+  abs_front_ = abs_rear_ = 1.0;
 
   // ---- throttle: speed-dependent base pedal + proportional term ----
   const double a_ff = std::max(0.0, a_prof) * 0.040;
-  double thr = std::clamp(P("throttle_base") + P("throttle_base_slope") * v + a_ff + P("throttle_kp") * speed_error, 0.0, 1.0);
+  // F4a: pedal -> acceleration delay measured 0.23 s median (FT6, actuator_delay.py; Monza 0.2 s): the P-term
+  // uses the reference speed v*thr_preview_time ahead. thr_preview_time = 0 -> teammate behaviour.
+  double speed_error_thr = speed_error;
+  // F4c (after FT7, spin at the C5 exit in 1st gear at 1.5 g): preview only in higher gears and at low lateral load
+  if (P("thr_preview_time") > 0.0 && static_cast<double>(t_state.gear) >= P("thr_preview_min_gear") &&
+      std::abs(t_state.ay) < P("thr_preview_ay_max")) {
+    const std::size_t ip = track_.Next(idx_ego_, static_cast<std::size_t>(v * P("thr_preview_time") / spacing));
+    speed_error_thr      = track_.vx[ip] - v;
+  }
+  double thr = std::clamp(P("throttle_base") + P("throttle_base_slope") * v + a_ff + P("throttle_kp") * speed_error_thr, 0.0, 1.0);
   if (in_brake_zone) {
     thr = std::min(thr, P("throttle_base") + P("throttle_base_slope") * v);  // no acceleration inside a braking zone
+  }
+  // X2: full pedal where the profile accelerates, the car is below it and the car is calm (FT2: 65 s per lap
+  // below the reference with partial pedal). Traction control and X1 below still limit the pedal.
+  // F6 (FT13R1, C3 entry): with brake_lead_time 0.10 s the X2 test above looks only ~0.1 s ahead, while the pedal
+  // acts 0.23 s late (FT6): full pedal lasted into the braking zone and the car reached C3 17 km/h above the
+  // reference. full_lookahead_time > 0: full pedal also requires the profile to accelerate v*full_lookahead_time ahead.
+  bool full_ahead_ok = true;
+  if (P("full_lookahead_time") > 0.0) {
+    const std::size_t ja = track_.Next(idx_ego_, static_cast<std::size_t>((v * P("full_lookahead_time") + 1.0) / spacing));
+    const std::size_t jb = track_.Next(ja, static_cast<std::size_t>(10.0 / spacing));
+    const double a_far   = (track_.vx[jb] * track_.vx[jb] - track_.vx[ja] * track_.vx[ja]) / (2.0 * 10.0);
+    full_ahead_ok        = a_far > P("full_aprof_min");
+  }
+  if (P("full_throttle_enable") > 0.5 && !in_brake_zone && v > P("beta_min_speed") && a_prof > P("full_aprof_min") &&
+      full_ahead_ok && speed_error > P("full_err_min") && std::abs(t_state.ay) < P("full_ay_max") &&
+      std::abs(t_state.beta) < P("beta_cap_start")) {
+    thr = 1.0;
   }
 
   // ---- traction control (test driver law, K04 + S4_ACC_U7800_B120: rear slip 0.06) ----
@@ -268,6 +354,17 @@ LongitudinalCmd ControlNode::ComputeLongitudinalCmd(const VehicleState &t_state)
   }
   traction_cap_ = (target < traction_cap_) ? target : std::min(target, traction_cap_ + P("cap_rise_rate") * dt);
   thr           = std::min(thr, traction_cap_);
+
+  // X1: gears 1-2 at high lateral acceleration: pedal cap falling with |ay| and limited pedal rise rate
+  // (FT1, C12 exit: 1st gear, 1.6 g, pedal 0.16 -> 0.56 in 0.25 s, rear wheel spin, spin).
+  if (P("lowgear_exit_enable") > 0.5 && t_state.gear <= 2) {
+    const double ay = std::abs(t_state.ay);
+    const double w  = std::clamp((ay - P("lowgear_ay_start")) / (P("lowgear_ay_full") - P("lowgear_ay_start")), 0.0, 1.0);
+    thr = std::min(thr, 1.0 - (1.0 - P("lowgear_cap_min")) * w);
+    if (ay > P("lowgear_ay_start")) {
+      thr = std::min(thr, throttle_cmd_ + P("lowgear_rise_rate") * dt);
+    }
+  }
 
   // ---- gradual throttle release in fast corners (lift-off oversteer, CIRCLE_R100_START_1122_0051) ----
   if (std::abs(t_state.ay) > P("release_ay") && thr < throttle_cmd_) {
@@ -293,10 +390,20 @@ std::int64_t ControlNode::ComputeGear(const VehicleState &t_state) {
     return gear_cmd_;
   }
   const double up = (gear_cmd_ <= 2) ? get_parameter("upshift_rpm_low").as_double() : get_parameter("upshift_rpm").as_double();
+  // F8 (FT16, C9): a downshift 3 -> 2 in the middle of C9 at 1.7 g (107 km/h, FT13 stayed in 3rd at 108 km/h) and an
+  // upshift 2 -> 3 at 1.97 g turned into a spin; FT13R1: upshift 3 -> 4 at the limiter during the C3 turn-in.
+  // gear_hold_ay < 1e9: while |ay| > gear_hold_ay keep the gear (upshift only at the limiter, 7990 rpm).
+  // F8b (FT18, C2 entry): holding the gear also while braking into a corner kept 4th gear at 4500 rpm through C2.
+  // Downshifts are held only while the throttle is on (mid-corner, the FT16 case); braking/coasting downshifts stay.
+  const bool high_ay = std::abs(t_state.ay) > get_parameter("gear_hold_ay").as_double();
+  if (high_ay && t_state.engine_rpm < 7990.0 && t_state.engine_rpm >= up) {
+    return gear_cmd_;                                   // no upshift at high |ay| below the limiter
+  }
+  const bool hold_down = high_ay && throttle_cmd_ > 0.1;
   if (t_state.engine_rpm >= up && gear_cmd_ < vehicle_.max_gear) {
     ++gear_cmd_;
     t_last_shift_ = time_;
-  } else if (gear_cmd_ > vehicle_.min_gear) {
+  } else if (gear_cmd_ > vehicle_.min_gear && !hold_down) {
     const double rpm_lower = t_state.engine_rpm * gear_ratios_[gear_cmd_ - 2] / gear_ratios_[gear_cmd_ - 1];
     if (rpm_lower <= get_parameter("downshift_target_rpm").as_double()) {
       --gear_cmd_;

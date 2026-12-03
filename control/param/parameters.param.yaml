@@ -1,6 +1,9 @@
 /polimove:
   base_software_control:
     ros__parameters:
+
+      # v65 stand-alone package: reference line shipped inside the package (overrides constants.param.yaml)
+      reference_line_file: "$HOME/sim_challenge/v65_ws/sim_challenge_base_software/reference/v65_v64_c8.csv"
       # Race controller v1 (Yas Marina). Sources: 01_analysis/vehicle_measurements.md, CHANGELOG section B.
 
       # LATERAL (law of the vehicle test driver 02_tools/perf_driver.py, validated in every Yas test run)
@@ -41,7 +44,7 @@
       brake_front_base: 40.0       # [bar]    front pressure per wheel limit = base ...
       brake_front_slope: 0.3       # [bar/(km/h)] ... + slope * speed (no front lock: 60 bar < 50 km/h, 72 < 100, 90 < 150)
       brake_slew_rate: 600.0       # [bar/s]  brake demand rate limit
-      brake_lead_time: 0.30         # [s]      B2: follow the profile braking curve from v*this ahead (brake build-up)
+      brake_lead_time: 0.10         # [s]      B2: follow the profile braking curve from v*this ahead (brake build-up)
       preview_trigger_decel: 16.0  # [m/s^2]  B2: the preview brakes only if it needs more than this (car above the curve)
 
       # GEARSHIFT
@@ -49,3 +52,23 @@
       upshift_rpm: 7700.0          # [rpm]    gears 3+ (later is faster; next gear engages ~200 rpm higher, limiter 8000)
       downshift_target_rpm: 6000.0 # [rpm]    downshift when the lower gear would run at or below this
       shift_min_interval: 0.4      # [s]      minimum time between two shifts (shift delay 0.20 s)
+
+      # X1-X3 (11-29, race controller v2; CHANGELOG section F). Values here = OFF = teammate v47 behaviour.
+      # Each test switches ONE of them on with -p name:=value (race2_run.sh), see the run folder params_override.txt.
+      lowgear_exit_enable: 1.0     # X1 [0/1]   gears 1-2: pedal cap and rise-rate limit at high lateral acceleration
+      lowgear_ay_start: 11.8       # X1 [m/s^2] 1.2 g
+      lowgear_ay_full: 16.7        # X1 [m/s^2] 1.7 g
+      lowgear_cap_min: 0.30        # X1 [-]
+      lowgear_rise_rate: 1.5       # X1 [1/s]
+      full_throttle_enable: 1.0    # X2 [0/1]   full pedal when the profile accelerates and the car is below it, calm
+      full_aprof_min: 1.0          # X2 [m/s^2]
+      full_ay_max: 9.8             # X2 [m/s^2] 1.0 g
+      full_err_min: 0.0            # X2 [m/s]
+      preview_err_max: 1000000000.0 # X3 [m/s]   preview braking only while err_a < this (1e9 = always, teammate)
+      thr_preview_time: 0.23        # F4a [s]     throttle P-term on the reference v*this ahead (0 = at the car, teammate)
+      brake_release_rate: 0.0      # F4b [bar/s] brake demand decrease rate (0 = same as brake_slew_rate, teammate)
+      thr_preview_min_gear: 3.0    # F4c [#]     throttle preview only from this gear (1 = always, as F4a)
+      thr_preview_ay_max: 9.8 # F4c [m/s^2] throttle preview only below this lateral acceleration
+      ellipse_ref_time: 0.15       # F5 [s]      brake ellipse also on v^2*|kappa_ref| up to v*this ahead (<0 = off, teammate)
+      full_lookahead_time: 0.0     # F6 [s]      X2 full pedal only if the profile still accelerates v*this ahead (0 = off, as before)
+      gear_hold_ay: 1000000000.0   # F8 [m/s^2]  no gear change while |ay| > this (upshift still at the limiter); 1e9 = off

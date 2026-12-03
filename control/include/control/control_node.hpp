@@ -26,6 +26,8 @@ struct VehicleState {
   double ay = 0.0;           // [m/s^2] lateral acceleration
   double engine_rpm = 0.0;   // [rpm]
   std::int64_t gear = 0;     // [#]     gear engaged
+  double wheel_fl = 0.0;     // [rad/s] front wheel speeds (F10 anti-lock)
+  double wheel_fr = 0.0;
   double wheel_rl = 0.0;     // [rad/s] rear wheel speeds
   double wheel_rr = 0.0;
 };
@@ -57,7 +59,7 @@ private:
     custom_msgs::msg::SimOut::SharedPtr sim_out_msg_{nullptr};
     std::mutex sim_out_msg_mutex_;
 
-    rclcpp::Clock::SharedPtr clock_ = get_clock();
+    rclcpp::Clock::SharedPtr clock_ = std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME);  // F9T: steady clock (system clock may be stepped)
 
     // Track and constants
     Track track_;
@@ -72,6 +74,8 @@ private:
     std::size_t idx_ego_{0};          // closest index of the actual pose (search hint)
     double steer_cmd_{0.0};           // [rad] last steering command (rate limit)
     double brake_cmd_{0.0};           // [bar] last total brake demand (slew limit)
+    double abs_front_{1.0};           // [-]   F10 anti-lock pressure factor, front axle
+    double abs_rear_{1.0};            // [-]   F10 anti-lock pressure factor, rear axle
     double throttle_cmd_{0.0};        // [0-1] last throttle command (gradual release)
     double traction_cap_{0.0};        // [0-1] traction-control pedal cap
     std::int64_t gear_cmd_{1};        // [#]   gear command
