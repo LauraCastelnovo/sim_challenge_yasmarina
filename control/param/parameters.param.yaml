@@ -3,7 +3,7 @@
     ros__parameters:
 
       # v65 stand-alone package: reference line shipped inside the package (overrides constants.param.yaml)
-      reference_line_file: "$HOME/sim_challenge/v65_ws/sim_challenge_base_software/reference/v65_v64_c8.csv"
+      reference_line_file: "$HOME/sim_challenge/v65_ws/sim_challenge_base_software/reference/v81_ultra.csv"
       # Race controller v1 (Yas Marina). Sources: 01_analysis/vehicle_measurements.md, CHANGELOG section B.
 
       # LATERAL (law of the vehicle test driver 02_tools/perf_driver.py, validated in every Yas test run)
